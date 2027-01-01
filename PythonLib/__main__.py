@@ -13,8 +13,11 @@ import json
 import sys
 import time
 
-from .client import DMA_STATUS_FIELDS, STATUS_FIELDS, Stm32RngClient
+from .client import DMA_STATUS_FIELDS, STATUS_FIELDS, Stm32RngClient, Stm32RngError
 from .distributions import DerivedRng
+from .system_client import SystemRngClient
+
+_ACTIVE_SOURCE = "stm32"
 
 USAGE = """STM32 硬件 RNG Python 库（USART1 460800 HEX 协议，自动探测串口）
 
@@ -28,15 +31,21 @@ USAGE = """STM32 硬件 RNG Python 库（USART1 460800 HEX 协议，自动探测
   -f, --format <FMT>       auto | hex | dec | f32 | bytes | json
   -q, --quiet              仅输出数值，省略状态信息
   --include-bt             自动探测时包含蓝牙虚拟串口（默认跳过）
+  --no-fallback            检测不到 STM32 时直接报错，不回退系统熵源
+  --system-entropy         跳过串口探测，直接使用操作系统熵源
   -h, --help               显示帮助
   -V, --version            显示版本
+
+未检测到 STM32 时默认回退到操作系统 CSPRNG（Windows BCryptGenRandom 或
+os.urandom/secrets），并在状态输出与 json 的 source 字段标明当前熵源。
+status 与 dma-status 为板级诊断命令，系统熵源下不可用。
 
 固件命令（缺省为 probe）:
   probe / discover / status / dma-status / raw / uniform-int MIN MAX
   uniform-f32 A B / normal MU SIGMA / exponential LAMBDA / bernoulli P
   bytes / stream TOTAL
 
-派生命令（基于固件 RAW 真随机熵）:
+派生命令（基于真随机熵）:
   poisson LAMBDA / binomial N P / geometric P / gamma SHAPE SCALE
   beta ALPHA BETA / chi-squared K (chisq) / lognormal MU SIGMA
   weibull SHAPE SCALE / cauchy X0 GAMMA / pareto XM ALPHA
@@ -120,6 +129,7 @@ def _print_values(
             json.dumps(
                 {
                     "mode": mode,
+                    "source": _ACTIVE_SOURCE,
                     "count": len(values),
                     "values": values,
                 },
@@ -165,6 +175,31 @@ def _i(args: list[str], index: int, name: str) -> int:
     return int(args[index])
 
 
+def _open_client(opts: dict[str, object]) -> tuple[Stm32RngClient | SystemRngClient, str]:
+    """按选项建立硬件会话或在未检测到板子时回退系统熵源。
+
+    :param opts: 已解析的命令行选项字典
+    :return: (客户端对象, 状态提示文本), 正常连接板子时提示为空
+    :raises Stm32RngError: 指定 --no-fallback 且未检测到 STM32
+    """
+    if opts["system_entropy"]:
+        dev = SystemRngClient()
+        return dev, f"显式使用系统熵源: {dev.backend}"
+    try:
+        dev = Stm32RngClient(
+            port=str(opts["port"]) if opts["port"] else None,
+            baudrate=int(opts["baud"]),
+            timeout=int(opts["timeout"]) / 1000.0,
+            include_bt=bool(opts["include_bt"]),
+        )
+        return dev, ""
+    except Stm32RngError as exc:
+        if opts["no_fallback"]:
+            raise
+        fallback = SystemRngClient()
+        return fallback, f"未检测到 STM32 ({exc})，回退系统熵源: {fallback.backend}"
+
+
 def main(argv: list[str] | None = None) -> int:
     """解析选项与命令，连接设备并输出结果。
 
@@ -176,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     from . import __version__
 
+    global _ACTIVE_SOURCE
     args = list(sys.argv[1:] if argv is None else argv)
     opts: dict[str, object] = {
         "port": None,
@@ -185,6 +221,8 @@ def main(argv: list[str] | None = None) -> int:
         "format": "auto",
         "quiet": False,
         "include_bt": False,
+        "no_fallback": False,
+        "system_entropy": False,
     }
     positional: list[str] = []
     index = 0
@@ -216,6 +254,14 @@ def main(argv: list[str] | None = None) -> int:
             continue
         if token == "--include-bt":
             opts["include_bt"] = True
+            index += 1
+            continue
+        if token == "--no-fallback":
+            opts["no_fallback"] = True
+            index += 1
+            continue
+        if token == "--system-entropy":
+            opts["system_entropy"] = True
             index += 1
             continue
         if token.startswith("--") and "=" in token:
@@ -260,14 +306,14 @@ def main(argv: list[str] | None = None) -> int:
             client.close()
         return 0
 
-    with Stm32RngClient(
-        port=str(opts["port"]) if opts["port"] else None,
-        baudrate=int(opts["baud"]),
-        timeout=int(opts["timeout"]) / 1000.0,
-        include_bt=bool(opts["include_bt"]),
-    ) as dev:
+    dev, notice = _open_client(opts)
+    _ACTIVE_SOURCE = dev.source_tag
+    with dev:
         if not opts["quiet"]:
-            print(f"已连接 {dev.port} @ {dev.baudrate} baud", file=sys.stderr)
+            if notice:
+                print(notice, file=sys.stderr)
+            else:
+                print(f"已连接 {dev.port} @ {dev.baudrate} baud", file=sys.stderr)
         out_fmt = "dec" if fmt == "auto" else fmt
         derived = DerivedRng(dev)
 

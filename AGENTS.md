@@ -10,7 +10,7 @@
 
 ## 红线
 
-1. 随机性只来自 STM32 片内硬件 RNG，SEIS/CEIS 错误在驱动里恢复重试，硬件失败返回错误帧，任何位置都不许回退伪随机算法。单元测试里的确定性伪随机源只能用于测试算法边界。
+1. 随机性只来自真随机熵源：板子在位时必须来自 STM32 片内硬件 RNG，SEIS/CEIS 错误在驱动里恢复重试，硬件失败返回错误帧；未检测到 STM32 时上位机允许回退到操作系统 CSPRNG（Windows BCryptGenRandom、Unix getrandom 熵池、Python os.urandom/secrets），并在 stderr 与 json 的 source 字段标明当前熵源。任何位置都不许回退确定性伪随机算法，单元测试里的确定性伪随机源只能用于测试算法边界。
 2. 固件只初始化 USART1，不改 COM2/COM3/COM4 的时钟、GPIO、DMA 或中断配置；USB CDC 虚拟串口走 USB OTG FS，在命令层占逻辑端口 CMD_USB_CDC_PORT，不额外初始化物理 USART。
 3. 单次请求最多 100 个 u32，最大应答帧 426 字节，必须留在 TX DMA 缓冲 512 字节以内。超过 100 个值由上位机分块，并逐块检查 seq 连续性。
 4. 命令层发送不能因为 TX FIFO 剩余空间不足整帧就整帧拒收，高波特率突发会静默丢应答。分块入队并靠丢字节计数判断背压。

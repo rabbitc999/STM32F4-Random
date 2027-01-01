@@ -15,7 +15,8 @@ import uuid
 from typing import Callable, Sequence, TypeVar
 
 from .client import Stm32RngClient
-from .entropy import HardwareEntropySource
+from .entropy import HardwareEntropySource, _EntropyCore
+from .system_client import SystemRngClient
 
 T = TypeVar("T")
 
@@ -362,17 +363,32 @@ def token(source: HardwareEntropySource, n_bytes: int) -> str:
 
 
 class DerivedRng:
-    """面向对象的高层封装，绑定客户端，按 size 批量生成派生分布样本。
+    """面向对象的高层封装，绑定客户端或熵源，按 size 批量生成派生分布样本。
 
-    所有方法共享同一个 HardwareEntropySource 实例，缓冲区耗尽时自动从固件
-    拉取新的 RAW 帧；参数校验由各采样函数完成。
+    所有方法共享同一个真随机熵源实例，板子路径缓冲区耗尽时自动拉取 RAW 帧，
+    系统路径从 BCryptGenRandom 或 os.urandom/secrets 补充；参数校验由各采样
+    函数完成。
 
-    :param client: 已连接的 Stm32RngClient，用于构造内部熵源
+    :param client: 已连接的 Stm32RngClient 或 SystemRngClient
+    :param source: 直接指定的 _EntropyCore 子类实例，优先于 client
     """
 
-    def __init__(self, client: Stm32RngClient) -> None:
-        self.client = client
-        self.source = HardwareEntropySource(client)
+    def __init__(
+        self,
+        client: Stm32RngClient | SystemRngClient | None = None,
+        source: _EntropyCore | None = None,
+    ) -> None:
+        if source is not None:
+            self.source: _EntropyCore = source
+            self.client = client
+        elif isinstance(client, SystemRngClient):
+            self.source = client.source
+            self.client = client
+        elif client is not None:
+            self.source = HardwareEntropySource(client)
+            self.client = client
+        else:
+            raise ValueError("DerivedRng 需要 client 或 source")
 
     def _draw(self, fn: Callable[..., T], size: int, *args: object) -> list[T]:
         """按 size 重复调用采样函数并汇总结果。

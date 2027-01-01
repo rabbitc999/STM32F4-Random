@@ -9,6 +9,7 @@
 mod distributions;
 mod entropy;
 mod protocol;
+mod system_entropy;
 mod win_serial;
 
 use std::io::{self, Write};
@@ -24,6 +25,7 @@ use entropy::EntropySource;
 use protocol::{
     build_frame, parse_rng_response, take_frame, Frame, Mode, ParseOutcome, MAX_COUNT,
 };
+use system_entropy::{backend_name, SystemEntropy};
 use win_serial::{enumerate_ports, port_number, SerialPort};
 
 const DEFAULT_BAUD: u32 = 460800;
@@ -64,6 +66,8 @@ struct Options {
     format: Format,
     quiet: bool,
     include_bt: bool,
+    no_fallback: bool,
+    system_entropy: bool,
     command: String,
     args: Vec<String>,
 }
@@ -90,9 +94,14 @@ fn print_usage() {
            -n, --count <N>          生成个数 1..{}（默认 1）\n\
            -f, --format <FMT>       auto | hex | dec | f32 | bytes | json\n\
            -q, --quiet              仅输出数值，省略状态信息\n\
-           --include-bt             自动探测时包含蓝牙虚拟串口（默认跳过，避免挂起）\n\
-           -h, --help               显示帮助\n\
-           -V, --version            显示版本\n\
+          --include-bt             自动探测时包含蓝牙虚拟串口（默认跳过，避免挂起）\n\
+          --no-fallback            检测不到 STM32 时直接报错，不回退系统熵源\n\
+          --system-entropy         跳过串口探测，直接使用操作系统熵源\n\
+          -h, --help               显示帮助\n\
+          -V, --version            显示版本\n\
+         \n\
+         未检测到 STM32 时默认回退到操作系统 CSPRNG（Windows BCryptGenRandom 或\n\
+         getrandom 熵池），并在输出中标注当前熵源；status 与 dma-status 仅板子可用。\n\
          \n\
          命令（缺省为 probe）:\n\
            probe                    探测锁定设备并输出 1 个原始随机数\n\
@@ -141,6 +150,8 @@ fn parse_args() -> Result<Options, String> {
         format: Format::Auto,
         quiet: false,
         include_bt: false,
+        no_fallback: false,
+        system_entropy: false,
         command: "probe".into(),
         args: Vec::new(),
     };
@@ -160,6 +171,8 @@ fn parse_args() -> Result<Options, String> {
             }
             "-q" | "--quiet" => opts.quiet = true,
             "--include-bt" => opts.include_bt = true,
+            "--no-fallback" => opts.no_fallback = true,
+            "--system-entropy" => opts.system_entropy = true,
             "-p" | "--port" | "-b" | "--baud" | "-t" | "--timeout" | "-n" | "--count"
             | "-f" | "--format" => {
                 i += 1;
@@ -415,6 +428,77 @@ struct ProbeWorker {
     tx: Sender<WorkerCmd>,
 }
 
+/// 活动熵源会话, 统一硬件串口会话与系统熵源回退两条路径。
+/// 除板级诊断命令外, 上层只通过 exchange 获取帧, 不必关心当前熵源来自哪里。
+enum ActiveRng {
+    Hardware(Session),
+    System(SystemEntropy),
+}
+
+impl ActiveRng {
+    /// 发送一次请求并得到应答帧; 系统路径下板级诊断命令明确报错。
+    fn exchange(&mut self, payload: &[u8], timeout_ms: u32) -> Result<Frame, String> {
+        match self {
+            ActiveRng::Hardware(session) => session.exchange(payload, timeout_ms),
+            ActiveRng::System(system) => {
+                if matches!(payload.first().copied(), Some(c) if c == Mode::Status.code() || c == Mode::DmaStatus.code()) {
+                    return Err("status 与 dma-status 需要 STM32 硬件设备, 当前使用系统熵源".into());
+                }
+                system.next_frame(payload)
+            }
+        }
+    }
+
+    /// 返回探测帧, 硬件路径复用 detect 阶段缓存的首帧, 系统路径即时生成。
+    fn probe_frame(&mut self, timeout_ms: u32) -> Result<Frame, String> {
+        match self {
+            ActiveRng::Hardware(session) => Ok(session.probe.clone()),
+            ActiveRng::System(_) => self.exchange(&[Mode::Raw.code(), 1], timeout_ms),
+        }
+    }
+
+    /// 返回用于 JSON 输出的端口名, 系统路径固定为 SYSTEM。
+    fn port(&self) -> &str {
+        match self {
+            ActiveRng::Hardware(session) => &session.port,
+            ActiveRng::System(_) => "SYSTEM",
+        }
+    }
+
+    /// 返回用于 JSON 输出的波特率, 系统路径为 0。
+    fn baud(&self) -> u32 {
+        match self {
+            ActiveRng::Hardware(session) => session.baud,
+            ActiveRng::System(_) => 0,
+        }
+    }
+
+    /// 返回 JSON 的 source 字段, 明确区分板子真随机与系统 CSPRNG。
+    fn source_tag(&self) -> &'static str {
+        match self {
+            ActiveRng::Hardware(_) => "stm32",
+            ActiveRng::System(_) => "system",
+        }
+    }
+
+    /// 返回状态提示文本。
+    fn label(&self) -> String {
+        match self {
+            ActiveRng::Hardware(session) => {
+                format!("已连接 {} @ {} baud", session.port, session.baud)
+            }
+            ActiveRng::System(_) => format!("使用系统熵源: {}", backend_name()),
+        }
+    }
+
+    /// 关闭底层串口资源, 系统熵源无需释放。
+    fn shutdown(self) {
+        if let ActiveRng::Hardware(mut session) = self {
+            session.close();
+        }
+    }
+}
+
 /// 自动探测并锁定设备。
 /// 为每个候选串口并发启动探测线程，按编号升序在默认配置下跳过蓝牙虚拟串口，
 /// 第一个返回 Ready 的端口成为活动 Session，其余线程收到 Close。
@@ -531,13 +615,26 @@ fn run(opts: &Options) -> Result<(), String> {
         return run_discover(opts);
     }
 
-    let mut session = detect(opts)?;
-    if !opts.quiet {
-        eprintln!("已连接 {} @ {} baud", session.port, session.baud);
+    let mut rng = if opts.system_entropy {
+        ActiveRng::System(SystemEntropy::new())
+    } else {
+        match detect(opts) {
+            Ok(session) => ActiveRng::Hardware(session),
+            Err(err) => {
+                if opts.no_fallback {
+                    return Err(err);
+                }
+                eprintln!("未检测到 STM32 ({}), 回退系统熵源: {}", err, backend_name());
+                ActiveRng::System(SystemEntropy::new())
+            }
+        }
+    };
+    if !opts.quiet && (rng.source_tag() == "stm32" || opts.system_entropy) {
+        eprintln!("{}", rng.label());
     }
 
-    let result = execute(opts, &mut session);
-    session.close();
+    let result = execute(opts, &mut rng);
+    rng.shutdown();
     result
 }
 
@@ -623,20 +720,22 @@ fn run_discover(opts: &Options) -> Result<(), String> {
 
 /// 在已连接的会话上执行具体命令。
 /// 依次处理 probe、Rust 派生模式、固件模式与 stream，参数解析或串口应答失败时返回 Err。
-fn execute(opts: &Options, session: &mut Session) -> Result<(), String> {
+fn execute(opts: &Options, rng: &mut ActiveRng) -> Result<(), String> {
     let cmd = opts.command.as_str();
     if cmd == "probe" {
-        let resp = parse_rng_response(&session.probe)?;
+        let frame = rng.probe_frame(opts.timeout_ms)?;
+        let resp = parse_rng_response(&frame)?;
         if !opts.quiet {
             eprintln!(
                 "探测成功: {} @ {} baud, ts={} ms, seq={} mode=RAW value=0x{:08X}",
-                session.port, session.baud, session.probe.timestamp_ms, resp.seq, resp.values[0]
+                rng.port(), rng.baud(), frame.timestamp_ms, resp.seq, resp.values[0]
             );
         }
         print_output(
             opts,
-            &session.port,
-            session.baud,
+            rng.port(),
+            rng.baud(),
+            rng.source_tag(),
             "raw",
             Some(resp.seq),
             &[Value::U32(resp.values[0])],
@@ -645,13 +744,13 @@ fn execute(opts: &Options, session: &mut Session) -> Result<(), String> {
         return Ok(());
     }
 
-    if run_derived_command(opts, session)? {
+    if run_derived_command(opts, rng)? {
         return Ok(());
     }
 
     let mode = match Mode::parse(cmd) {
         Some(m) => m,
-        None if cmd == "stream" => return run_stream(opts, session),
+        None if cmd == "stream" => return run_stream(opts, rng),
         None => return Err(format!("未知命令: {}", cmd)),
     };
 
@@ -705,7 +804,7 @@ fn execute(opts: &Options, session: &mut Session) -> Result<(), String> {
     payload.push(count);
     payload.extend_from_slice(&params);
 
-    let frame = session.exchange(&payload, opts.timeout_ms)?;
+    let frame = rng.exchange(&payload, opts.timeout_ms)?;
     let resp = parse_rng_response(&frame)?;
     let values: Vec<Value> = match mode {
         Mode::Raw | Mode::Bytes | Mode::Status | Mode::DmaStatus => resp
@@ -727,8 +826,9 @@ fn execute(opts: &Options, session: &mut Session) -> Result<(), String> {
     let diag = diagnostic_names(mode);
     print_output(
         opts,
-        &session.port,
-        session.baud,
+        rng.port(),
+        rng.baud(),
+        rng.source_tag(),
         mode.name(),
         Some(resp.seq),
         &values,
@@ -742,7 +842,7 @@ fn execute(opts: &Options, session: &mut Session) -> Result<(), String> {
 /// 逐帧校验模式、个数与 seq 连续性（按 count 递增且允许回绕）。
 /// 参数非法、应答不符、seq 断档或标准输出写入失败时返回 Err；
 /// quiet 为 false 时向 stderr 打印帧数、下行字节数与吞吐速率。
-fn run_stream(opts: &Options, session: &mut Session) -> Result<(), String> {
+fn run_stream(opts: &Options, rng: &mut ActiveRng) -> Result<(), String> {
     let total: usize = opts
         .args
         .first()
@@ -763,7 +863,7 @@ fn run_stream(opts: &Options, session: &mut Session) -> Result<(), String> {
     while remaining > 0 {
         let chunk = remaining.min(MAX_COUNT as usize) as u8;
         let payload = [Mode::Raw.code(), chunk];
-        let frame = session.exchange(&payload, opts.timeout_ms)?;
+        let frame = rng.exchange(&payload, opts.timeout_ms)?;
         let resp = parse_rng_response(&frame)?;
         if resp.mode != Mode::Raw.code() || resp.count != chunk {
             return Err("stream 应答模式或个数不符".into());
@@ -790,12 +890,13 @@ fn run_stream(opts: &Options, session: &mut Session) -> Result<(), String> {
     let elapsed = started.elapsed().as_secs_f64();
     if !opts.quiet {
         eprintln!(
-            "完成: {} 个 u32 / {} 帧, 下行 {} 字节, 耗时 {:.3}s, 速率 {:.1} kB/s, seq 连续",
+            "完成: {} 个 u32 / {} 帧, 下行 {} 字节, 耗时 {:.3}s, 速率 {:.1} kB/s, seq 连续, source={}",
             total,
             requests,
             total_bytes,
             elapsed,
-            total_bytes as f64 / elapsed.max(0.001) / 1000.0
+            total_bytes as f64 / elapsed.max(0.001) / 1000.0,
+            rng.source_tag()
         );
     }
     Ok(())
@@ -960,6 +1061,7 @@ fn print_output(
     opts: &Options,
     port: &str,
     baud: u32,
+    source: &str,
     mode: &str,
     seq: Option<u32>,
     values: &[Value],
@@ -968,9 +1070,10 @@ fn print_output(
     if opts.format == Format::Json {
         let seq_str = seq.map(|s| format!(",\"seq\":{}", s)).unwrap_or_default();
         println!(
-            "{{\"port\":\"{}\",\"baud\":{},\"mode\":\"{}\",\"count\":{}{},\"values\":[{}]}}",
+            "{{\"port\":\"{}\",\"baud\":{},\"source\":\"{}\",\"mode\":\"{}\",\"count\":{}{},\"values\":[{}]}}",
             port,
             baud,
+            source,
             mode,
             values.len(),
             seq_str,
@@ -1032,7 +1135,7 @@ type FetchDyn<'a> = &'a mut dyn FnMut(&[u8]) -> Result<Frame, String>;
 /// 参数 `sampler` 负责解析模式参数并生成单个 Value；采样或取熵失败返回 Err。
 fn run_derived<S>(
     opts: &Options,
-    session: &mut Session,
+    rng: &mut ActiveRng,
     name: &str,
     mut sampler: S,
 ) -> Result<(), String>
@@ -1040,16 +1143,16 @@ where
     S: for<'a> FnMut(&mut EntropySource<FetchDyn<'a>>) -> Result<Value, String>,
 {
     let timeout_ms = opts.timeout_ms;
-    let mut fetch = |payload: &[u8]| session.exchange(payload, timeout_ms);
+    let mut fetch = |payload: &[u8]| rng.exchange(payload, timeout_ms);
     let fetch_dyn: FetchDyn<'_> = &mut fetch;
     let mut source = EntropySource::new(fetch_dyn);
     let mut values = Vec::with_capacity(opts.count as usize);
     for _ in 0..opts.count {
         values.push(sampler(&mut source)?);
     }
-    // 释放 source 对 session 的可变借用，随后输出才能读取 port 与 baud
+    // 释放 source 对 rng 的可变借用，随后输出才能读取端口与熵源标签
     drop(source);
-    print_output(opts, &session.port, session.baud, name, None, &values, None);
+    print_output(opts, rng.port(), rng.baud(), rng.source_tag(), name, None, &values, None);
     Ok(())
 }
 
@@ -1095,75 +1198,75 @@ where
 
 /// 处理所有由 Rust 派生的扩展模式；返回 true 表示命令已处理，未匹配时返回 Ok(false)。
 /// 参数解析越界、熵源取数或采样失败时返回 Err。
-fn run_derived_command(opts: &Options, session: &mut Session) -> Result<bool, String> {
+fn run_derived_command(opts: &Options, rng: &mut ActiveRng) -> Result<bool, String> {
     let cmd = opts.command.as_str();
     let args = &opts.args;
 
     match cmd {
         "poisson" => {
             let lambda = parse_f64_arg(args, 0, "lambda")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Int(poisson(src, lambda)? as i64))
             })?;
         }
         "binomial" => {
             let n = parse_usize_arg(args, 0, "n")? as u64;
             let p = parse_f64_arg(args, 1, "p")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Int(binomial(src, n, p)? as i64))
             })?;
         }
         "geometric" | "geom" => {
             let p = parse_f64_arg(args, 0, "p")?;
-            run_derived(opts, session, "geometric", |src| {
+            run_derived(opts, rng, "geometric", |src| {
                 Ok(Value::Int(geometric(src, p)? as i64))
             })?;
         }
         "gamma" => {
             let shape = parse_f64_arg(args, 0, "shape")?;
             let scale = parse_f64_arg(args, 1, "scale")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Float(gamma(src, shape, scale)?))
             })?;
         }
         "beta" => {
             let alpha = parse_f64_arg(args, 0, "alpha")?;
             let beta_param = parse_f64_arg(args, 1, "beta")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Float(beta(src, alpha, beta_param)?))
             })?;
         }
         "chi-squared" | "chisq" => {
             let k = parse_f64_arg(args, 0, "k")?;
-            run_derived(opts, session, "chi-squared", |src| {
+            run_derived(opts, rng, "chi-squared", |src| {
                 Ok(Value::Float(chi_squared(src, k)?))
             })?;
         }
         "lognormal" | "log-normal" => {
             let mu = parse_f64_arg(args, 0, "mu")?;
             let sigma = parse_f64_arg(args, 1, "sigma")?;
-            run_derived(opts, session, "lognormal", |src| {
+            run_derived(opts, rng, "lognormal", |src| {
                 Ok(Value::Float(lognormal(src, mu, sigma)?))
             })?;
         }
         "weibull" => {
             let shape = parse_f64_arg(args, 0, "shape")?;
             let scale = parse_f64_arg(args, 1, "scale")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Float(weibull(src, shape, scale)?))
             })?;
         }
         "cauchy" => {
             let x0 = parse_f64_arg(args, 0, "x0")?;
             let gamma_param = parse_f64_arg(args, 1, "gamma")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Float(cauchy(src, x0, gamma_param)?))
             })?;
         }
         "pareto" => {
             let xm = parse_f64_arg(args, 0, "xm")?;
             let alpha = parse_f64_arg(args, 1, "alpha")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Float(pareto(src, xm, alpha)?))
             })?;
         }
@@ -1175,25 +1278,25 @@ fn run_derived_command(opts: &Options, session: &mut Session) -> Result<bool, St
             for index in 0..args.len() {
                 weights.push(parse_f64_arg(args, index, &format!("w{}", index + 1))?);
             }
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Int(discrete(src, &weights)? as i64))
             })?;
         }
         "shuffle" => {
             let n = parse_usize_arg(args, 0, "n")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::List(shuffle(src, n)?))
             })?;
         }
         "sample" => {
             let n = parse_usize_arg(args, 0, "n")?;
             let k = parse_usize_arg(args, 1, "k")?;
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::List(sample(src, n, k)?))
             })?;
         }
         "uuid" => {
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 Ok(Value::Text(generate_uuid(src)?))
             })?;
         }
@@ -1202,7 +1305,7 @@ fn run_derived_command(opts: &Options, session: &mut Session) -> Result<bool, St
             if bytes_len == 0 || bytes_len > 4096 {
                 return Err("token 的字节数须在 1..4096 内".into());
             }
-            run_derived(opts, session, cmd, |src| {
+            run_derived(opts, rng, cmd, |src| {
                 let mut buf = vec![0u8; bytes_len];
                 src.fill_bytes(&mut buf)?;
                 Ok(Value::Text(

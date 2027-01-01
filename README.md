@@ -1,6 +1,6 @@
 # 硬件随机数生成器
 
-一块 STM32F407VET6 开发板，用芯片自带的随机数电路出数，通过串口送到电脑。固件只管产数和应答，电脑端用 Rust 或 Python 取数、生成分布样本和做抽样。
+一块 STM32F407VET6 开发板，用芯片自带的随机数电路出数，通过串口送到电脑。固件只管产数和应答，电脑端用 Rust 或 Python 取数、生成分布样本和做抽样。未检测到板子时自动回退到操作系统真随机熵源，并在输出中标明当前熵源。
 
 ![开发板实物](image/实物照片.jpg)
 
@@ -10,6 +10,7 @@
 - 固件支持均匀整数、均匀浮点、正态、指数、伯努利和字节流
 - 电脑端另外提供泊松、二项、Gamma、Beta、洗牌、抽样、UUID、随机 token 等 15 种生成方式，样本都来自板子的真随机输出
 - 插上 USB 跑命令会自动找端口，不用先去设备管理器查 COM 号
+- 没接板子也能跑：自动回退 Windows BCryptGenRandom 或 getrandom 熵池，stderr 与 json 的 source 字段会标明熵源
 - 能查设备状态和传输统计，线松了或者丢包时方便定位
 
 ## 快速开始
@@ -47,6 +48,17 @@ python -m PythonLib status
 ```
 
 蓝牙虚拟串口在部分电脑上打开会卡住，自动探测默认跳过它。确实要走蓝牙时给 Rust 命令加 `--include-bt`。
+
+不带板子时所有产数与派生命令都能直接跑，加 `--system-entropy` 可跳过串口探测，加 `--no-fallback` 则要求必须有板子：
+
+```bash
+cargo run --release --offline -- --system-entropy -n 10 raw -f json
+python -m PythonLib --system-entropy -n 10 raw -f json
+cargo run --release --offline -- --no-fallback raw
+python -m PythonLib --no-fallback raw
+```
+
+`status` 与 `dma-status` 只读板级寄存器和 DMA 计数，系统熵源下会明确报错。
 
 ## 文档
 

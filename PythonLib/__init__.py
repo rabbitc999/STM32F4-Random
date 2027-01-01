@@ -15,12 +15,14 @@
         print(rng.poisson(5.0, size=10))   # 派生泊松分布
         print(rng.uuid4(size=2))           # UUID v4
 
-无 pyserial 时 Windows 下自动回退到 ctypes + Win32 API；所有随机性均来自
-STM32 硬件 RNG，不做伪随机回退。
+无 pyserial 时 Windows 下自动回退到 ctypes + Win32 API；未检测到 STM32 时
+自动回退到操作系统熵源（Windows BCryptGenRandom 或 os.urandom/secrets），
+输出中标明当前熵源，全程不做确定性伪随机回退。
 
 导出接口按职责分层，serial_transport 负责串口字节流，protocol 负责 HEX 帧与
-CRC32，client 负责自动探测与分块请求，entropy 与 distributions 负责派生分布，
-__main__ 提供与 RustCLI 命令对齐的入口。
+CRC32，client 负责自动探测与分块请求，system_entropy 与 system_client 负责
+系统熵源回退，entropy 与 distributions 负责派生分布，__main__ 提供与 RustCLI
+命令对齐的入口。
 """
 
 from .client import (
@@ -49,7 +51,9 @@ from .distributions import (
     uuid4,
     weibull,
 )
-from .entropy import HardwareEntropySource
+from .entropy import HardwareEntropySource, SystemEntropySource
+from .system_client import SystemRngClient
+from .system_entropy import SystemEntropyError, backend_name, system_random_bytes
 from .protocol import (
     CMD_RNG,
     FOOTER,
@@ -84,6 +88,11 @@ __all__ = [
     "ProbeResult",
     "DerivedRng",
     "HardwareEntropySource",
+    "SystemEntropySource",
+    "SystemRngClient",
+    "SystemEntropyError",
+    "backend_name",
+    "system_random_bytes",
     "SerialTransport",
     "PortInfo",
     "enumerate_ports",
