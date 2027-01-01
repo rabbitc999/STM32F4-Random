@@ -72,6 +72,9 @@ class ProbeResult:
 class Stm32RngClient:
     """与 STM32 硬件 RNG 固件通信的客户端（非线程安全）。
 
+    与 SystemRngClient 共享 is_hardware 与 source_tag 标记, 供 CLI 输出
+    统一标注当前熵源, 硬件路径固定为 stm32。
+
     :param port: 串口名（如 ``COM7`` 或 ``/dev/ttyUSB0``），``None`` 表示自动探测
     :param baudrate: 指定端口时的波特率，默认 460800
     :param timeout: 单帧应答超时（秒）
@@ -95,6 +98,8 @@ class Stm32RngClient:
         self.include_bt = include_bt
         self.probe_baudrates = tuple(probe_baudrates)
         self.protocol_errors = 0
+        self.is_hardware = True
+        self.source_tag = "stm32"
         self._transport: SerialTransport | None = None
         self.port: str = ""
         self.baudrate: int = 0

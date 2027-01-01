@@ -32,6 +32,20 @@ const DEFAULT_BAUD: u32 = 460800;
 const DISCOVERY_BAUDS: [u32; 3] = [DEFAULT_BAUD, 115200, 9600];
 const DEFAULT_TIMEOUT_MS: u32 = 800;
 
+const REPL_USAGE: &str = "交互模式，启动时探测一次并复用同一会话。\n\
+\n\
+产数命令与单次运行一致: probe / raw / uniform-int / normal / poisson / uuid / token 等\n\
+交互控制命令:\n\
+  info                 显示当前熵源与连接状态\n\
+  set count N          设置默认生成个数 1..100\n\
+  set format FMT       设置默认输出格式 auto | hex | dec | f32 | bytes | json\n\
+  set quiet on | off   设置是否省略状态信息\n\
+  discover             重新枚举串口设备，不改变当前会话\n\
+  reconnect            重新探测串口或回退系统熵源\n\
+  help                 显示本帮助\n\
+  exit / quit / q      退出交互模式，也可按 Ctrl-D\n\
+行内 -n / -f / -q 选项只对本行生效，例如: raw -n 5 -f json\n";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Format {
     Auto,
@@ -58,6 +72,7 @@ impl Format {
     }
 }
 
+#[derive(Debug, Clone)]
 struct Options {
     port: Option<String>,
     baud: Option<u32>,
@@ -68,6 +83,7 @@ struct Options {
     include_bt: bool,
     no_fallback: bool,
     system_entropy: bool,
+    repl: bool,
     command: String,
     args: Vec<String>,
 }
@@ -97,11 +113,15 @@ fn print_usage() {
           --include-bt             自动探测时包含蓝牙虚拟串口（默认跳过，避免挂起）\n\
           --no-fallback            检测不到 STM32 时直接报错，不回退系统熵源\n\
           --system-entropy         跳过串口探测，直接使用操作系统熵源\n\
+          --repl                   进入交互模式，等效于 repl 子命令\n\
           -h, --help               显示帮助\n\
           -V, --version            显示版本\n\
          \n\
          未检测到 STM32 时默认回退到操作系统 CSPRNG（Windows BCryptGenRandom 或\n\
          getrandom 熵池），并在输出中标注当前熵源；status 与 dma-status 仅板子可用。\n\
+         \n\
+         交互命令:\n\
+           repl                     启动交互模式，复用一次探测到的会话\n\
          \n\
          命令（缺省为 probe）:\n\
            probe                    探测锁定设备并输出 1 个原始随机数\n\
@@ -152,6 +172,7 @@ fn parse_args() -> Result<Options, String> {
         include_bt: false,
         no_fallback: false,
         system_entropy: false,
+        repl: false,
         command: "probe".into(),
         args: Vec::new(),
     };
@@ -173,6 +194,7 @@ fn parse_args() -> Result<Options, String> {
             "--include-bt" => opts.include_bt = true,
             "--no-fallback" => opts.no_fallback = true,
             "--system-entropy" => opts.system_entropy = true,
+            "--repl" => opts.repl = true,
             "-p" | "--port" | "-b" | "--baud" | "-t" | "--timeout" | "-n" | "--count"
             | "-f" | "--format" => {
                 i += 1;
@@ -492,8 +514,8 @@ impl ActiveRng {
     }
 
     /// 关闭底层串口资源, 系统熵源无需释放。
-    fn shutdown(self) {
-        if let ActiveRng::Hardware(mut session) = self {
+    fn shutdown(&mut self) {
+        if let ActiveRng::Hardware(session) = self {
             session.close();
         }
     }
@@ -609,26 +631,34 @@ fn main() {
     }
 }
 
-/// 分发 discover 与普通命令。普通命令先探测锁定设备，执行完毕后关闭会话并返回结果。
+/// 按选项建立活动熵源会话，未检测到板子且未禁止回退时切到系统熵源。
+/// 参数 `opts` 提供串口、超时、回退策略；探测失败且指定 --no-fallback 返回 Err。
+fn open_rng(opts: &Options) -> Result<ActiveRng, String> {
+    if opts.system_entropy {
+        return Ok(ActiveRng::System(SystemEntropy::new()));
+    }
+    match detect(opts) {
+        Ok(session) => Ok(ActiveRng::Hardware(session)),
+        Err(err) => {
+            if opts.no_fallback {
+                return Err(err);
+            }
+            eprintln!("未检测到 STM32 ({}), 回退系统熵源: {}", err, backend_name());
+            Ok(ActiveRng::System(SystemEntropy::new()))
+        }
+    }
+}
+
+/// 分发 discover、repl 与普通命令。普通命令先探测锁定设备，执行完毕后关闭会话。
 fn run(opts: &Options) -> Result<(), String> {
     if opts.command == "discover" {
         return run_discover(opts);
     }
+    if opts.command == "repl" || opts.repl {
+        return run_repl(opts);
+    }
 
-    let mut rng = if opts.system_entropy {
-        ActiveRng::System(SystemEntropy::new())
-    } else {
-        match detect(opts) {
-            Ok(session) => ActiveRng::Hardware(session),
-            Err(err) => {
-                if opts.no_fallback {
-                    return Err(err);
-                }
-                eprintln!("未检测到 STM32 ({}), 回退系统熵源: {}", err, backend_name());
-                ActiveRng::System(SystemEntropy::new())
-            }
-        }
-    };
+    let mut rng = open_rng(opts)?;
     if !opts.quiet && (rng.source_tag() == "stm32" || opts.system_entropy) {
         eprintln!("{}", rng.label());
     }
@@ -636,6 +666,188 @@ fn run(opts: &Options) -> Result<(), String> {
     let result = execute(opts, &mut rng);
     rng.shutdown();
     result
+}
+
+/// REPL 单行解析结果。
+#[derive(Debug)]
+enum ReplAction {
+    Exit,
+    Help,
+    Info,
+    Set(String, String),
+    Discover,
+    Reconnect,
+    Command(Options),
+}
+
+/// 解析 REPL 单行输入，行内 -n / -f / -q 只覆盖该行的默认设置。
+/// 参数 `line` 为用户输入，`state` 为当前默认选项；选项非法时返回 Err。
+fn parse_repl_line(line: &str, state: &Options) -> Result<ReplAction, String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    let mut positional: Vec<String> = Vec::new();
+    let mut line_opts = state.clone();
+    let mut i = 0;
+    while i < tokens.len() {
+        let token = tokens[i];
+        match token {
+            "-q" | "--quiet" => line_opts.quiet = true,
+            "-n" | "--count" | "-f" | "--format" => {
+                i += 1;
+                let val = tokens
+                    .get(i)
+                    .ok_or_else(|| format!("选项 {} 缺少参数", token))?;
+                if token == "-n" || token == "--count" {
+                    let n = val
+                        .parse::<u8>()
+                        .map_err(|_| format!("非法个数: {}", val))?;
+                    if n == 0 || n > MAX_COUNT {
+                        return Err(format!("个数须在 1..{} 之间", MAX_COUNT));
+                    }
+                    line_opts.count = n;
+                } else {
+                    line_opts.format = Format::parse(val)?;
+                }
+            }
+            _ if token.starts_with("--count=") => {
+                let val = &token["--count=".len()..];
+                let n = val
+                    .parse::<u8>()
+                    .map_err(|_| format!("非法个数: {}", val))?;
+                if n == 0 || n > MAX_COUNT {
+                    return Err(format!("个数须在 1..{} 之间", MAX_COUNT));
+                }
+                line_opts.count = n;
+            }
+            _ if token.starts_with("--format=") => {
+                line_opts.format = Format::parse(&token["--format=".len()..])?;
+            }
+            _ => positional.push(token.to_string()),
+        }
+        i += 1;
+    }
+    if positional.is_empty() {
+        return Ok(ReplAction::Command(line_opts));
+    }
+    let cmd = positional.remove(0);
+    match cmd.as_str() {
+        "exit" | "quit" | "q" => Ok(ReplAction::Exit),
+        "help" | "?" => Ok(ReplAction::Help),
+        "info" | "source" => Ok(ReplAction::Info),
+        "discover" => Ok(ReplAction::Discover),
+        "reconnect" => Ok(ReplAction::Reconnect),
+        "set" => {
+            if positional.len() != 2 {
+                return Err("用法: set count N | set format FMT | set quiet on|off".into());
+            }
+            Ok(ReplAction::Set(
+                positional[0].to_ascii_lowercase(),
+                positional[1].to_ascii_lowercase(),
+            ))
+        }
+        _ => {
+            line_opts.command = cmd;
+            line_opts.args = positional;
+            Ok(ReplAction::Command(line_opts))
+        }
+    }
+}
+
+/// 应用 REPL 的 set 命令，更新默认选项。
+fn apply_repl_set(state: &mut Options, key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "count" => {
+            let n = value.parse::<u8>().map_err(|_| format!("非法个数: {}", value))?;
+            if n == 0 || n > MAX_COUNT {
+                return Err(format!("个数须在 1..{} 之间", MAX_COUNT));
+            }
+            state.count = n;
+        }
+        "format" => state.format = Format::parse(value)?,
+        "quiet" => match value {
+            "on" | "1" => state.quiet = true,
+            "off" | "0" => state.quiet = false,
+            _ => return Err("quiet 仅接受 on 或 off".into()),
+        },
+        _ => return Err(format!("未知设置项: {}", key)),
+    }
+    println!("已设置 {}={}", key, value);
+    Ok(())
+}
+
+/// 启动交互模式，复用一次探测到的会话反复执行命令。
+/// 参数 `opts` 提供初始熵源设置与默认输出选项；EOF 或 exit 正常退出。
+fn run_repl(opts: &Options) -> Result<(), String> {
+    let mut state = opts.clone();
+    let mut rng = open_rng(&state)?;
+    if state.system_entropy || rng.source_tag() == "stm32" {
+        eprintln!("{}", rng.label());
+    }
+    eprintln!("交互模式已启动，输入 help 查看命令，exit 退出");
+
+    let stdin = io::stdin();
+    loop {
+        print!("rng> ");
+        io::stdout()
+            .flush()
+            .map_err(|e| format!("刷新标准输出失败: {}", e))?;
+        let mut line = String::new();
+        match stdin.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) => return Err(format!("读取输入失败: {}", e)),
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_repl_line(trimmed, &state) {
+            Ok(ReplAction::Exit) => break,
+            Ok(ReplAction::Help) => print!("{}", REPL_USAGE),
+            Ok(ReplAction::Info) => {
+                let link = match &rng {
+                    ActiveRng::Hardware(session) => format!("{} @ {} baud", session.port, session.baud),
+                    ActiveRng::System(_) => backend_name().to_string(),
+                };
+                println!(
+                    "source={} link={} count={} format={}",
+                    rng.source_tag(),
+                    link,
+                    state.count,
+                    format!("{:?}", state.format).to_ascii_lowercase()
+                );
+            }
+            Ok(ReplAction::Set(key, value)) => {
+                if let Err(err) = apply_repl_set(&mut state, &key, &value) {
+                    eprintln!("错误: {}", err);
+                }
+            }
+            Ok(ReplAction::Discover) => {
+                if let Err(err) = run_discover(&state) {
+                    eprintln!("错误: {}", err);
+                }
+            }
+            Ok(ReplAction::Reconnect) => {
+                rng.shutdown();
+                match open_rng(&state) {
+                    Ok(next) => {
+                        rng = next;
+                        if state.system_entropy || rng.source_tag() == "stm32" {
+                            eprintln!("{}", rng.label());
+                        }
+                    }
+                    Err(err) => eprintln!("错误: {}", err),
+                }
+            }
+            Ok(ReplAction::Command(line_opts)) => {
+                if let Err(err) = execute(&line_opts, &mut rng) {
+                    eprintln!("错误: {}", err);
+                }
+            }
+            Err(err) => eprintln!("错误: {}", err),
+        }
+    }
+    rng.shutdown();
+    Ok(())
 }
 
 /// 并发探测所有候选串口并打印每个端口的波特率与 seq 或失败原因。
@@ -726,10 +938,17 @@ fn execute(opts: &Options, rng: &mut ActiveRng) -> Result<(), String> {
         let frame = rng.probe_frame(opts.timeout_ms)?;
         let resp = parse_rng_response(&frame)?;
         if !opts.quiet {
-            eprintln!(
-                "探测成功: {} @ {} baud, ts={} ms, seq={} mode=RAW value=0x{:08X}",
-                rng.port(), rng.baud(), frame.timestamp_ms, resp.seq, resp.values[0]
-            );
+            if rng.source_tag() == "system" {
+                eprintln!(
+                    "系统熵源输出: {}, ts={} ms, seq={} mode=RAW value=0x{:08X}",
+                    backend_name(), frame.timestamp_ms, resp.seq, resp.values[0]
+                );
+            } else {
+                eprintln!(
+                    "探测成功: {} @ {} baud, ts={} ms, seq={} mode=RAW value=0x{:08X}",
+                    rng.port(), rng.baud(), frame.timestamp_ms, resp.seq, resp.values[0]
+                );
+            }
         }
         print_output(
             opts,
@@ -1316,4 +1535,76 @@ fn run_derived_command(opts: &Options, rng: &mut ActiveRng) -> Result<bool, Stri
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod repl_tests {
+    use super::{apply_repl_set, parse_repl_line, Format, Options, ReplAction, DEFAULT_TIMEOUT_MS, MAX_COUNT};
+
+    fn base_options() -> Options {
+        Options {
+            port: None,
+            baud: None,
+            timeout_ms: DEFAULT_TIMEOUT_MS,
+            count: 1,
+            format: Format::Auto,
+            quiet: false,
+            include_bt: false,
+            no_fallback: false,
+            system_entropy: false,
+            repl: false,
+            command: "probe".into(),
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn repl_parses_control_actions() {
+        let state = base_options();
+        assert!(matches!(parse_repl_line("exit", &state), Ok(ReplAction::Exit)));
+        assert!(matches!(parse_repl_line("quit", &state), Ok(ReplAction::Exit)));
+        assert!(matches!(parse_repl_line("help", &state), Ok(ReplAction::Help)));
+        assert!(matches!(parse_repl_line("info", &state), Ok(ReplAction::Info)));
+        assert!(matches!(parse_repl_line("discover", &state), Ok(ReplAction::Discover)));
+        assert!(matches!(parse_repl_line("reconnect", &state), Ok(ReplAction::Reconnect)));
+        match parse_repl_line("set count 10", &state) {
+            Ok(ReplAction::Set(k, v)) => {
+                assert_eq!(k, "count");
+                assert_eq!(v, "10");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn repl_parses_inline_options_and_set() {
+        let mut state = base_options();
+        match parse_repl_line("raw -n 5 -f json -q", &state) {
+            Ok(ReplAction::Command(o)) => {
+                assert_eq!(o.command, "raw");
+                assert_eq!(o.count, 5);
+                assert_eq!(o.format, Format::Json);
+                assert!(o.quiet);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        assert_eq!(state.count, 1);
+        apply_repl_set(&mut state, "count", "7").unwrap();
+        apply_repl_set(&mut state, "format", "hex").unwrap();
+        apply_repl_set(&mut state, "quiet", "on").unwrap();
+        assert_eq!(state.count, 7);
+        assert_eq!(state.format, Format::Hex);
+        assert!(state.quiet);
+        match parse_repl_line("poisson 5", &state) {
+            Ok(ReplAction::Command(o)) => {
+                assert_eq!(o.command, "poisson");
+                assert_eq!(o.args, vec!["5"]);
+                assert_eq!(o.count, 7);
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        assert!(parse_repl_line("raw -n 0", &state).is_err());
+        assert!(parse_repl_line("raw -f unknown", &state).is_err());
+        assert!(apply_repl_set(&mut state, "count", &format!("{}", MAX_COUNT + 1)).is_err());
+    }
 }

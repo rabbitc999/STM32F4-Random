@@ -33,12 +33,16 @@ USAGE = """STM32 硬件 RNG Python 库（USART1 460800 HEX 协议，自动探测
   --include-bt             自动探测时包含蓝牙虚拟串口（默认跳过）
   --no-fallback            检测不到 STM32 时直接报错，不回退系统熵源
   --system-entropy         跳过串口探测，直接使用操作系统熵源
+  --repl                   进入交互模式，等效于 repl 子命令
   -h, --help               显示帮助
   -V, --version            显示版本
 
 未检测到 STM32 时默认回退到操作系统 CSPRNG（Windows BCryptGenRandom 或
 os.urandom/secrets），并在状态输出与 json 的 source 字段标明当前熵源。
 status 与 dma-status 为板级诊断命令，系统熵源下不可用。
+
+交互命令:
+  repl                     启动交互模式，复用一次探测到的会话
 
 固件命令（缺省为 probe）:
   probe / discover / status / dma-status / raw / uniform-int MIN MAX
@@ -50,6 +54,21 @@ status 与 dma-status 为板级诊断命令，系统熵源下不可用。
   beta ALPHA BETA / chi-squared K (chisq) / lognormal MU SIGMA
   weibull SHAPE SCALE / cauchy X0 GAMMA / pareto XM ALPHA
   discrete W1 [W2...] / shuffle N / sample N K / uuid / token BYTES
+"""
+
+REPL_USAGE = """交互模式，启动时探测一次并复用同一会话。
+
+产数命令与单次运行一致: probe / raw / uniform-int / normal / poisson / uuid / token 等
+交互控制命令:
+  info                 显示当前熵源与连接状态
+  set count N          设置默认生成个数 1..100
+  set format FMT       设置默认输出格式 auto | hex | dec | f32 | bytes | json
+  set quiet on | off   设置是否省略状态信息
+  discover             重新枚举串口设备，不改变当前会话
+  reconnect            重新探测串口或回退系统熵源
+  help                 显示本帮助
+  exit / quit / q      退出交互模式，也可按 Ctrl-D 或 Ctrl-C
+行内 -n / -f / -q 选项只对本行生效，例如: raw -n 5 -f json
 """
 
 
@@ -200,6 +219,256 @@ def _open_client(opts: dict[str, object]) -> tuple[Stm32RngClient | SystemRngCli
         return fallback, f"未检测到 STM32 ({exc})，回退系统熵源: {fallback.backend}"
 
 
+def run_command(
+    dev: Stm32RngClient | SystemRngClient,
+    derived: DerivedRng,
+    command: str,
+    cmd_args: list[str],
+    fmt: str,
+    count: int,
+    quiet: bool,
+) -> None:
+    """在已有会话上执行单条产数或派生命令, 供普通 CLI 与 REPL 共用。
+
+    :param dev: 已连接的 Stm32RngClient 或 SystemRngClient
+    :param derived: 绑定同一客户端的 derived 分布封装
+    :param command: 命令名
+    :param cmd_args: 命令位置参数
+    :param fmt: 输出格式
+    :param count: 生成个数 1..100
+    :param quiet: 为 True 时省略状态信息
+    :raises ValueError: 命令参数非法或未知命令
+    :raises RuntimeError: 设备通信或熵源读取失败
+    """
+    out_fmt = "dec" if fmt == "auto" else fmt
+    # 固件模式
+    if command == "probe":
+        _print_values([dev.probe()], "hex" if fmt == "auto" else fmt, True, "probe", None)
+    elif command == "status":
+        data = dev.status()
+        _print_values(list(data.values()), out_fmt, True, "status", STATUS_FIELDS)
+    elif command in ("dma-status", "dma_status", "dma"):
+        data = dev.dma_status()
+        _print_values(list(data.values()), out_fmt, True, "dma_status", DMA_STATUS_FIELDS)
+    elif command == "raw":
+        _print_values(dev.raw(count), "hex" if fmt == "auto" else out_fmt, quiet, "raw", None)
+    elif command in ("uniform-int", "uniform_int", "uint"):
+        _print_values(
+            dev.uniform_int(_i(cmd_args, 0, "min"), _i(cmd_args, 1, "max"), count),
+            out_fmt, quiet, "uniform_int", None,
+        )
+    elif command in ("uniform-f32", "uniform_f32", "uf32"):
+        _print_values(
+            dev.uniform_f32(_f(cmd_args, 0, "a"), _f(cmd_args, 1, "b"), count),
+            out_fmt, quiet, "uniform_f32", None,
+        )
+    elif command == "normal":
+        _print_values(
+            dev.normal(_f(cmd_args, 0, "mu"), _f(cmd_args, 1, "sigma"), count),
+            out_fmt, quiet, "normal", None,
+        )
+    elif command in ("exponential", "exp"):
+        _print_values(dev.exponential(_f(cmd_args, 0, "lambda"), count), out_fmt, quiet, "exponential", None)
+    elif command in ("bernoulli", "bern"):
+        _print_values(dev.bernoulli(_f(cmd_args, 0, "p"), count), out_fmt, quiet, "bernoulli", None)
+    elif command == "bytes":
+        raw = dev.random_bytes(count)
+        values = list(int.from_bytes(raw[i : i + 4], "big") for i in range(0, len(raw), 4))
+        _print_values(values, "bytes" if out_fmt == "auto" else out_fmt, quiet, "bytes", None)
+    elif command == "stream":
+        total = _i(cmd_args, 0, "total")
+        started = time.monotonic()
+        values = dev.stream(total)
+        elapsed = time.monotonic() - started
+        _print_values(values, out_fmt, True, "stream", None)
+        if not quiet:
+            print(
+                f"总字节={4 * len(values)} 耗时={elapsed:.3f}s "
+                f"吞吐={4 * len(values) / max(elapsed, 1e-6) / 1024:.1f} kB/s",
+                file=sys.stderr,
+            )
+    # 派生模式
+    elif command == "poisson":
+        _print_values(derived.poisson(_f(cmd_args, 0, "lambda"), count), out_fmt, quiet, command, None)
+    elif command == "binomial":
+        _print_values(derived.binomial(_i(cmd_args, 0, "n"), _f(cmd_args, 1, "p"), count), out_fmt, quiet, command, None)
+    elif command in ("geometric", "geom"):
+        _print_values(derived.geometric(_f(cmd_args, 0, "p"), count), out_fmt, quiet, "geometric", None)
+    elif command == "gamma":
+        _print_values(derived.gamma(_f(cmd_args, 0, "shape"), _f(cmd_args, 1, "scale"), count), out_fmt, quiet, command, None)
+    elif command == "beta":
+        _print_values(derived.beta(_f(cmd_args, 0, "alpha"), _f(cmd_args, 1, "beta"), count), out_fmt, quiet, command, None)
+    elif command in ("chi-squared", "chi_squared", "chisq"):
+        _print_values(derived.chi_squared(_f(cmd_args, 0, "k"), count), out_fmt, quiet, "chi-squared", None)
+    elif command in ("lognormal", "log-normal"):
+        _print_values(derived.lognormal(_f(cmd_args, 0, "mu"), _f(cmd_args, 1, "sigma"), count), out_fmt, quiet, "lognormal", None)
+    elif command == "weibull":
+        _print_values(derived.weibull(_f(cmd_args, 0, "shape"), _f(cmd_args, 1, "scale"), count), out_fmt, quiet, command, None)
+    elif command == "cauchy":
+        _print_values(derived.cauchy(_f(cmd_args, 0, "x0"), _f(cmd_args, 1, "gamma"), count), out_fmt, quiet, command, None)
+    elif command == "pareto":
+        _print_values(derived.pareto(_f(cmd_args, 0, "xm"), _f(cmd_args, 1, "alpha"), count), out_fmt, quiet, command, None)
+    elif command == "discrete":
+        if not cmd_args:
+            raise ValueError("discrete 至少需要一个权重")
+        _print_values(derived.discrete([float(w) for w in cmd_args], count), out_fmt, quiet, command, None)
+    elif command == "shuffle":
+        _print_values(derived.shuffle(_i(cmd_args, 0, "n"), count), out_fmt, quiet, command, None)
+    elif command == "sample":
+        _print_values(derived.sample(_i(cmd_args, 0, "n"), _i(cmd_args, 1, "k"), count), out_fmt, quiet, command, None)
+    elif command == "uuid":
+        _print_values(derived.uuid4(count), out_fmt, quiet, command, None)
+    elif command == "token":
+        _print_values(derived.token(_i(cmd_args, 0, "bytes"), count), out_fmt, quiet, command, None)
+    else:
+        raise ValueError(f"未知命令: {command}")
+
+
+def parse_repl_line(line: str, state: dict[str, object]) -> tuple[str, list[str], int, str, bool]:
+    """解析 REPL 单行输入，合并行内选项与当前默认状态。
+
+    :param line: 用户输入的一行文本
+    :param state: REPL 默认状态，含 count、format、quiet
+    :return: (命令名, 位置参数, 本行 count, 本行 format, 本行 quiet)
+    :raises ValueError: 行内选项值非法
+    """
+    tokens = line.split()
+    local_count = int(state["count"])
+    local_fmt = str(state["format"])
+    local_quiet = bool(state["quiet"])
+    positional: list[str] = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in ("-q", "--quiet"):
+            local_quiet = True
+            index += 1
+            continue
+        if token.startswith("--count=") or token.startswith("--format="):
+            key, value = token[2:].split("=", 1)
+            if key == "count":
+                local_count = int(value)
+            else:
+                local_fmt = value.lower()
+            index += 1
+            continue
+        if token in ("-n", "--count", "-f", "--format"):
+            if index + 1 >= len(tokens):
+                raise ValueError(f"选项 {token} 缺少值")
+            if token in ("-n", "--count"):
+                local_count = int(tokens[index + 1])
+            else:
+                local_fmt = tokens[index + 1].lower()
+            index += 2
+            continue
+        positional.append(token)
+        index += 1
+    if local_fmt not in ("auto", "hex", "dec", "f32", "bytes", "json"):
+        raise ValueError(f"未知输出格式: {local_fmt}")
+    if not 1 <= local_count <= 100:
+        raise ValueError("count 须在 1..100 内")
+    return (positional[0] if positional else "", positional[1:], local_count, local_fmt, local_quiet)
+
+
+def run_repl(opts: dict[str, object]) -> int:
+    """启动交互模式，复用一次会话反复执行命令。
+
+    :param opts: 已解析的命令行选项，决定初始熵源与默认输出设置
+    :return: 进程退出码，正常退出为 0
+    """
+    global _ACTIVE_SOURCE
+
+    def connect() -> tuple[Stm32RngClient | SystemRngClient, str]:
+        global _ACTIVE_SOURCE
+        dev, notice = _open_client(opts)
+        _ACTIVE_SOURCE = dev.source_tag
+        return dev, notice
+
+    dev, notice = connect()
+    state: dict[str, object] = {
+        "count": int(opts["count"]),
+        "format": str(opts["format"]),
+        "quiet": bool(opts["quiet"]),
+    }
+    print("交互模式已启动，输入 help 查看命令，exit 退出")
+    try:
+        if notice:
+            print(notice, file=sys.stderr)
+        else:
+            print(f"已连接 {dev.port} @ {dev.baudrate} baud", file=sys.stderr)
+        derived = DerivedRng(dev)
+        while True:
+            try:
+                line = input("rng> ")
+            except (EOFError, KeyboardInterrupt):
+                print()
+                break
+            if not line.strip():
+                continue
+            try:
+                command, cmd_args, count, fmt, quiet = parse_repl_line(line, state)
+                if command in ("exit", "quit", "q"):
+                    break
+                if command in ("help", "?"):
+                    print(REPL_USAGE)
+                    continue
+                if command in ("info", "source"):
+                    label = f"{dev.port} @ {dev.baudrate} baud" if dev.is_hardware else dev.backend
+                    print(f"source={dev.source_tag} link={label} count={state['count']} format={state['format']}")
+                    continue
+                if command == "set":
+                    if len(cmd_args) != 2:
+                        raise ValueError("用法: set count N | set format FMT | set quiet on|off")
+                    key, value = cmd_args[0].lower(), cmd_args[1].lower()
+                    if key == "count":
+                        n = int(value)
+                        if not 1 <= n <= 100:
+                            raise ValueError("count 须在 1..100 内")
+                        state["count"] = n
+                    elif key == "format":
+                        if value not in ("auto", "hex", "dec", "f32", "bytes", "json"):
+                            raise ValueError(f"未知输出格式: {value}")
+                        state["format"] = value
+                    elif key == "quiet":
+                        if value not in ("on", "off", "1", "0"):
+                            raise ValueError("quiet 仅接受 on 或 off")
+                        state["quiet"] = value in ("on", "1")
+                    else:
+                        raise ValueError(f"未知设置项: {key}")
+                    print(f"已设置 {key}={value}")
+                    continue
+                if command == "discover":
+                    client = Stm32RngClient(
+                        port=str(opts["port"]) if opts["port"] else None,
+                        baudrate=int(opts["baud"]),
+                        timeout=int(opts["timeout"]) / 1000.0,
+                        include_bt=bool(opts["include_bt"]),
+                    )
+                    try:
+                        found = client.discover()
+                    finally:
+                        client.close()
+                    for result in found:
+                        print(f"{result.port} @ {result.baudrate} seq={result.seq} value=0x{result.value:08X}")
+                    print(f"探测完成: {len(found)} 个端口可用")
+                    continue
+                if command == "reconnect":
+                    dev.close()
+                    dev, notice = connect()
+                    derived = DerivedRng(dev)
+                    if notice:
+                        print(notice, file=sys.stderr)
+                    else:
+                        print(f"已连接 {dev.port} @ {dev.baudrate} baud", file=sys.stderr)
+                    continue
+                run_command(dev, derived, command, cmd_args, fmt, count, quiet)
+            except (ValueError, RuntimeError, OSError) as exc:
+                print(f"错误: {exc}", file=sys.stderr)
+    finally:
+        dev.close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """解析选项与命令，连接设备并输出结果。
 
@@ -223,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
         "include_bt": False,
         "no_fallback": False,
         "system_entropy": False,
+        "repl": False,
     }
     positional: list[str] = []
     index = 0
@@ -264,6 +534,10 @@ def main(argv: list[str] | None = None) -> int:
             opts["system_entropy"] = True
             index += 1
             continue
+        if token == "--repl":
+            opts["repl"] = True
+            index += 1
+            continue
         if token.startswith("--") and "=" in token:
             key, value = token[2:].split("=", 1)
             if key in ("port", "baud", "timeout", "count", "format"):
@@ -292,6 +566,9 @@ def main(argv: list[str] | None = None) -> int:
     command = positional[0] if positional else "probe"
     cmd_args = positional[1:]
 
+    if command == "repl" or opts["repl"]:
+        return run_repl(opts)
+
     # discover 单独处理，因为它需要列出所有候选设备而不建立长连接。
     if command == "discover":
         client = Stm32RngClient(
@@ -314,100 +591,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(notice, file=sys.stderr)
             else:
                 print(f"已连接 {dev.port} @ {dev.baudrate} baud", file=sys.stderr)
-        out_fmt = "dec" if fmt == "auto" else fmt
         derived = DerivedRng(dev)
-
-        # 固件模式
-        if command == "probe":
-            _print_values([dev.probe()], "hex" if fmt == "auto" else fmt, True, "probe", None)
-        elif command == "status":
-            data = dev.status()
-            _print_values(list(data.values()), out_fmt, True, "status", STATUS_FIELDS)
-        elif command in ("dma-status", "dma_status", "dma"):
-            data = dev.dma_status()
-            _print_values(
-                list(data.values()), out_fmt, True, "dma_status", DMA_STATUS_FIELDS
-            )
-        elif command == "raw":
-            _print_values(
-                dev.raw(count), "hex" if fmt == "auto" else out_fmt, bool(opts["quiet"]), "raw", None
-            )
-        elif command in ("uniform-int", "uniform_int", "uint"):
-            _print_values(
-                dev.uniform_int(_i(cmd_args, 0, "min"), _i(cmd_args, 1, "max"), count),
-                out_fmt, bool(opts["quiet"]), "uniform_int", None,
-            )
-        elif command in ("uniform-f32", "uniform_f32", "uf32"):
-            _print_values(
-                dev.uniform_f32(_f(cmd_args, 0, "a"), _f(cmd_args, 1, "b"), count),
-                out_fmt, bool(opts["quiet"]), "uniform_f32", None,
-            )
-        elif command == "normal":
-            _print_values(
-                dev.normal(_f(cmd_args, 0, "mu"), _f(cmd_args, 1, "sigma"), count),
-                out_fmt, bool(opts["quiet"]), "normal", None,
-            )
-        elif command in ("exponential", "exp"):
-            _print_values(
-                dev.exponential(_f(cmd_args, 0, "lambda"), count),
-                out_fmt, bool(opts["quiet"]), "exponential", None,
-            )
-        elif command in ("bernoulli", "bern"):
-            _print_values(
-                dev.bernoulli(_f(cmd_args, 0, "p"), count),
-                out_fmt, bool(opts["quiet"]), "bernoulli", None,
-            )
-        elif command == "bytes":
-            raw = dev.random_bytes(count)
-            values = list(int.from_bytes(raw[i : i + 4], "big") for i in range(0, len(raw), 4))
-            _print_values(values, "bytes" if out_fmt == "auto" else out_fmt, bool(opts["quiet"]), "bytes", None)
-        elif command == "stream":
-            total = _i(cmd_args, 0, "total")
-            started = time.monotonic()
-            values = dev.stream(total)
-            elapsed = time.monotonic() - started
-            _print_values(values, out_fmt, True, "stream", None)
-            if not opts["quiet"]:
-                print(
-                    f"总字节={4 * len(values)} 耗时={elapsed:.3f}s "
-                    f"吞吐={4 * len(values) / max(elapsed, 1e-6) / 1024:.1f} kB/s",
-                    file=sys.stderr,
-                )
-        # 派生模式
-        elif command == "poisson":
-            _print_values(derived.poisson(_f(cmd_args, 0, "lambda"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "binomial":
-            _print_values(derived.binomial(_i(cmd_args, 0, "n"), _f(cmd_args, 1, "p"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command in ("geometric", "geom"):
-            _print_values(derived.geometric(_f(cmd_args, 0, "p"), count), out_fmt, bool(opts["quiet"]), "geometric", None)
-        elif command == "gamma":
-            _print_values(derived.gamma(_f(cmd_args, 0, "shape"), _f(cmd_args, 1, "scale"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "beta":
-            _print_values(derived.beta(_f(cmd_args, 0, "alpha"), _f(cmd_args, 1, "beta"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command in ("chi-squared", "chi_squared", "chisq"):
-            _print_values(derived.chi_squared(_f(cmd_args, 0, "k"), count), out_fmt, bool(opts["quiet"]), "chi-squared", None)
-        elif command in ("lognormal", "log-normal"):
-            _print_values(derived.lognormal(_f(cmd_args, 0, "mu"), _f(cmd_args, 1, "sigma"), count), out_fmt, bool(opts["quiet"]), "lognormal", None)
-        elif command == "weibull":
-            _print_values(derived.weibull(_f(cmd_args, 0, "shape"), _f(cmd_args, 1, "scale"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "cauchy":
-            _print_values(derived.cauchy(_f(cmd_args, 0, "x0"), _f(cmd_args, 1, "gamma"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "pareto":
-            _print_values(derived.pareto(_f(cmd_args, 0, "xm"), _f(cmd_args, 1, "alpha"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "discrete":
-            if not cmd_args:
-                raise ValueError("discrete 至少需要一个权重")
-            _print_values(derived.discrete([float(w) for w in cmd_args], count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "shuffle":
-            _print_values(derived.shuffle(_i(cmd_args, 0, "n"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "sample":
-            _print_values(derived.sample(_i(cmd_args, 0, "n"), _i(cmd_args, 1, "k"), count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "uuid":
-            _print_values(derived.uuid4(count), out_fmt, bool(opts["quiet"]), command, None)
-        elif command == "token":
-            _print_values(derived.token(_i(cmd_args, 0, "bytes"), count), out_fmt, bool(opts["quiet"]), command, None)
-        else:
-            raise ValueError(f"未知命令: {command}")
+        run_command(dev, derived, command, cmd_args, fmt, count, bool(opts["quiet"]))
     return 0
 
 

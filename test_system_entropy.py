@@ -11,11 +11,13 @@ import contextlib
 import io
 import json
 import unittest
+from unittest import mock
 
 from PythonLib import __main__ as cli
-from PythonLib.client import Stm32RngError
+from PythonLib.client import Stm32RngClient, Stm32RngError
 from PythonLib.distributions import DerivedRng
 from PythonLib.entropy import SystemEntropySource
+from PythonLib.protocol import build_frame, parse_rng_response
 from PythonLib.system_client import SystemRngClient
 from PythonLib.system_entropy import backend_name, system_random_bytes
 
@@ -111,8 +113,75 @@ class SystemEntropyTests(unittest.TestCase):
             cli.main(["--system-entropy", "status"])
 
     def test_cli_no_fallback_requires_device(self) -> None:
-        with self.assertRaises(Stm32RngError):
-            cli.main(["--no-fallback", "-t", "50", "raw"])
+        def no_device(_opts: dict[str, object]) -> tuple[object, str]:
+            raise Stm32RngError("模拟未检测到 STM32")
+
+        with mock.patch.object(cli, "_open_client", side_effect=no_device):
+            with self.assertRaises(Stm32RngError):
+                cli.main(["--no-fallback", "-t", "50", "raw"])
+
+    def test_repl_reuses_source_and_handles_control(self) -> None:
+        script = (
+            "info\n"
+            "raw -n 3 -f json\n"
+            "set count 2\n"
+            "set format json\n"
+            "raw\n"
+            "badcmd\n"
+            "exit\n"
+        )
+        out = io.StringIO()
+        err = io.StringIO()
+        with (
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(err),
+            mock.patch("sys.stdin", io.StringIO(script)),
+        ):
+            code = cli.main(["repl", "--system-entropy"])
+        self.assertEqual(code, 0)
+        text = out.getvalue()
+        self.assertIn("source=system", text)
+        payloads = [
+            json.loads(line[line.index("{"):])
+            for line in text.splitlines()
+            if '"mode"' in line and "{" in line
+        ]
+        self.assertEqual(len(payloads), 2)
+        self.assertTrue(all(p["source"] == "system" for p in payloads))
+        self.assertEqual([p["count"] for p in payloads], [3, 2])
+        self.assertIn("错误: 未知命令: badcmd", err.getvalue())
+
+    def test_hardware_client_source_tag(self):
+        with mock.patch("PythonLib.client.SerialTransport") as transport:
+            transport.return_value.is_open = True
+            client = Stm32RngClient(port="COMx")
+        self.assertTrue(client.is_hardware)
+        self.assertEqual(client.source_tag, "stm32")
+
+    def test_virtual_cdc_loopback_frames_and_seq(self):
+        from PythonLib.protocol import Mode
+        from test_usb_cdc_loopback import CdcLink, encode_request_payload
+
+        link = CdcLink(None)
+        first, _ = link.exchange(build_frame())
+        self.assertEqual(parse_rng_response(first).seq, 0)
+        second, _ = link.exchange(build_frame(encode_request_payload(Mode.RAW, 100)))
+        resp = parse_rng_response(second)
+        self.assertEqual(resp.seq, 1)
+        self.assertEqual(resp.mode, int(Mode.RAW))
+        self.assertEqual(resp.count, 100)
+        self.assertEqual(len(resp.values), 100)
+
+    def test_virtual_cdc_backpressure_rejects_whole_frames(self):
+        from PythonLib.protocol import Mode
+        from test_usb_cdc_loopback import CdcLink, encode_request_payload
+
+        link = CdcLink(None)
+        requests = [build_frame(encode_request_payload(Mode.RAW, 100)) for _ in range(12)]
+        ok, bad = link.burst(requests)
+        self.assertEqual((ok, bad), (4, 0))
+        self.assertEqual(link.device.rejected, 8)
+        self.assertEqual(link.device.tx_dropped, 8 * 426)
 
 
 if __name__ == "__main__":

@@ -60,6 +60,25 @@ python -m PythonLib --no-fallback raw
 
 `status` 与 `dma-status` 只读板级寄存器和 DMA 计数，系统熵源下会明确报错。
 
+## 交互模式
+
+`repl` 子命令或 `--repl` 选项进入交互模式，启动时只探测一次，后续命令复用同一会话与熵源，不用每条命令重新扫端口：
+
+```bash
+./dist/stm32-rng-cli.exe repl
+python -m PythonLib repl
+```
+
+交互行支持全部产数与派生命令，行内 `-n`、`-f`、`-q` 只对本行生效。另有 `info` 查看当前熵源、`set count N`、`set format FMT`、`set quiet on|off` 修改默认设置、`discover` 重新枚举端口、`reconnect` 重新探测、`help`、`exit`（Ctrl-D 也可退出）。
+
+```text
+rng> info
+rng> raw -n 5 -f json
+rng> set format json
+rng> poisson 5
+rng> exit
+```
+
 ## 文档
 
 - [01-实测指标](doc/01-实测指标.md) 吞吐、统计检验和各项测试的实际结果
@@ -84,6 +103,8 @@ python -m PythonLib --no-fallback raw
 cd RustCLI && cargo test --offline
 python -m unittest
 ```
+
+`python test_usb_cdc_loopback.py` 按固件 CDC 参数做主机侧闭环收发；板子通过 PA11/PA12 接入并枚举出 `STM32 RNG VCP` 后加 `--port COMx` 可对真机 CDC 端口跑同一套闭环。
 
 连上板子后跑 `test_rng_hex.py`、`test_dma_460800.py`、`test_rust_derived.py` 和 `test_pythonlib.py` 可以看完整回归结果，具体数字记在 [01-实测指标](doc/01-实测指标.md)。
 
