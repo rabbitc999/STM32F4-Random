@@ -4,6 +4,8 @@
 
 ![开发板实物](image/实物照片.jpg)
 
+![开发板运行](image/运行图.jpg)
+
 ## 能做什么
 
 - 板子直接给原始 32 位随机数，也能按指定区间和分布出数
@@ -95,7 +97,7 @@ rng> exit
 - [RustCLI/](RustCLI/) Rust 命令行工具
 - [PythonLib/](PythonLib/) Python 客户端与分布库
 - [doc/](doc/) 实测指标与技术原理
-- [image/](image/) 开发板实物照片
+- [image/](image/) 开发板实物与运行照片
 
 ## 测试
 
